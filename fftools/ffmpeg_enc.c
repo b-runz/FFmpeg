@@ -760,8 +760,11 @@ static int encode_frame(OutputFile *of, OutputStream *ost, AVFrame *frame,
             return AVERROR(ENOMEM);
         fd->wallclock[LATENCY_PROBE_ENC_POST] = av_gettime_relative();
 
-        // attach extradata to first packet if the encoder was reinitialized
-        if (!ep->got_first_packet && ep->packets_encoded && enc->extradata_size) {
+        // attach extradata to first packet if the encoder was reinitialized,
+        // or if it only produced extradata after encoding its first packet
+        // (e.g. V4L2 M2M hardware encoders that emit SPS/PPS in-band)
+        if (!ep->got_first_packet && enc->extradata_size &&
+            (ep->packets_encoded || !ost->st->codecpar->extradata_size)) {
             uint8_t *extradata = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA,
                                                          enc->extradata_size);
             if (!extradata)

@@ -1144,11 +1144,20 @@ static int mkv_assemble_native_codecprivate(AVFormatContext *s, AVIOContext *dyn
     case AV_CODEC_ID_WAVPACK:
         return put_wv_codecpriv(dyn_cp, extradata, extradata_size);
     case AV_CODEC_ID_H264:
-        return ff_isom_write_avcc(dyn_cp, extradata,
-                                  extradata_size);
+        if (extradata_size)
+            return ff_isom_write_avcc(dyn_cp, extradata,
+                                      extradata_size);
+        /* V4L2 M2M encoders only emit SPS/PPS with the first encoded
+         * packet; reserve space for CodecPrivate to be filled from
+         * AV_PKT_DATA_NEW_EXTRADATA once available. */
+        *size_to_reserve = 256;
+        break;
     case AV_CODEC_ID_HEVC:
-        return ff_isom_write_hvcc(dyn_cp, extradata,
-                                  extradata_size, 0, s);
+        if (extradata_size)
+            return ff_isom_write_hvcc(dyn_cp, extradata,
+                                      extradata_size, 0, s);
+        *size_to_reserve = 512;
+        break;
     case AV_CODEC_ID_VVC:
         return ff_isom_write_vvcc(dyn_cp, extradata,
                                   extradata_size, 0);
@@ -3104,6 +3113,17 @@ static int mkv_check_new_extra_data(AVFormatContext *s, const AVPacket *pkt)
         }
         break;
 #endif
+    case AV_CODEC_ID_H264:
+    case AV_CODEC_ID_HEVC:
+        if (side_data_size && mkv->track.bc && !par->extradata_size) {
+            // Late parameter sets from a V4L2 M2M encoder (SPS/PPS or
+            // VPS/SPS/PPS in Annex-B); overwrite the reserved CodecPrivate.
+            ret = mkv_update_codecprivate(s, mkv, side_data, side_data_size,
+                                          par, mkv->track.bc, track, 0);
+            if (ret < 0)
+                return ret;
+        }
+        break;
     // FIXME: Remove the following once libaom starts propagating proper extradata during init()
     //        See https://bugs.chromium.org/p/aomedia/issues/detail?id=2208
     case AV_CODEC_ID_AV1:

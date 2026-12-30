@@ -28,6 +28,7 @@
 #include "libavcodec/avcodec.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "codec_internal.h"
 #include "profiles.h"
@@ -284,6 +285,78 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
     return ff_v4l2_context_enqueue_frame(output, frame);
 }
 
+static int v4l2_set_extradata_from_packet(AVCodecContext *avctx, AVPacket *avpkt)
+{
+    const uint8_t *buf = avpkt->data;
+    int size = avpkt->size;
+    int i, last_param_end = 0;
+    uint8_t *extradata;
+
+    if (avctx->extradata || !buf || size <= 0)
+        return 0;
+    if (avctx->codec_id != AV_CODEC_ID_H264 && avctx->codec_id != AV_CODEC_ID_HEVC)
+        return 0;
+
+    /* The v4l2 encoder emits Annex-B (start codes). Collect the leading
+     * parameter-set NALs (SPS/PPS for H.264, VPS/SPS/PPS for HEVC) so the
+     * muxer can build codec-private data (e.g. Matroska AVCC/HVCC). */
+    for (i = 0; i + 4 < size; ) {
+        int start_len = 0;
+        int nalu_end, j;
+        uint8_t nal_type;
+
+        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+            start_len = 3;
+        else if (i + 3 < size && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1)
+            start_len = 4;
+        else {
+            i++;
+            continue;
+        }
+        nalu_end = size;
+        for (j = i + start_len; j + 3 < size; j++) {
+            if (buf[j] == 0 && buf[j + 1] == 0 &&
+                (buf[j + 2] == 1 || (j + 3 < size && buf[j + 2] == 0 && buf[j + 3] == 1))) {
+                nalu_end = j;
+                break;
+            }
+        }
+
+        if (avctx->codec_id == AV_CODEC_ID_H264) {
+            nal_type = buf[i + start_len] & 0x1f;
+            /* SPS(7), PPS(8); also keep SEI(6) if it precedes them. Stop at VCL. */
+            if (nal_type >= 1 && nal_type <= 5)
+                break;
+            if (nal_type == 7 || nal_type == 8 || nal_type == 6)
+                last_param_end = nalu_end;
+            else if (last_param_end > 0)
+                break;
+        } else {
+            nal_type = (buf[i + start_len] >> 1) & 0x3f;
+            /* VPS(32), SPS(33), PPS(34); keep prefix SEI(39/40). Stop at VCL (<32). */
+            if (nal_type < 32)
+                break;
+            if (nal_type == 32 || nal_type == 33 || nal_type == 34 || nal_type == 39 || nal_type == 40)
+                last_param_end = nalu_end;
+            else if (last_param_end > 0)
+                break;
+        }
+        i = nalu_end;
+    }
+
+    if (last_param_end <= 0)
+        return 0;
+
+    extradata = av_mallocz(last_param_end + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!extradata)
+        return AVERROR(ENOMEM);
+    memcpy(extradata, buf, last_param_end);
+    avctx->extradata = extradata;
+    avctx->extradata_size = last_param_end;
+    av_log(avctx, AV_LOG_DEBUG, "v4l2_m2m_enc: set extradata from first packet (%d bytes)\n", last_param_end);
+    return 0;
+}
+
 static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
@@ -328,7 +401,10 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
     }
 
 dequeue:
-    return ff_v4l2_context_dequeue_packet(capture, avpkt);
+    ret = ff_v4l2_context_dequeue_packet(capture, avpkt);
+    if (!ret)
+        ret = v4l2_set_extradata_from_packet(avctx, avpkt);
+    return ret;
 }
 
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
